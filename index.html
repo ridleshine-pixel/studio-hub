@@ -4521,8 +4521,8 @@ create policy "public_hub_access" on hub_folders for all using (true) with check
       const isRestricted = sessionAccessMode === 'view' || sessionAccessMode === 'work';
       document.getElementById('backToHomeBtn').classList.toggle('hidden', !inFolder || isRestricted);
       const expBtn = document.getElementById('openExportSlidesBtn');
-      if (expBtn) expBtn.classList.toggle('hidden', !inFolder);
-      document.getElementById('shareFolderHeaderBtn').classList.toggle('hidden', !inFolder || sessionAccessMode === 'view');
+      if (expBtn) expBtn.classList.toggle('hidden', !inFolder || isRestricted);
+      document.getElementById('shareFolderHeaderBtn').classList.toggle('hidden', !inFolder || isRestricted);
       document.getElementById('openThemeModalBtn').classList.toggle('hidden', !inFolder || isRestricted);
       document.getElementById('toggleRoleLockBtn').classList.toggle('hidden', isRestricted);
       document.getElementById('openShareModalBtn').classList.toggle('hidden', isRestricted);
@@ -4562,6 +4562,11 @@ create policy "public_hub_access" on hub_folders for all using (true) with check
 
       const main = document.getElementById('mainContent');
       if (!inFolder) {
+        if (isRestricted) {
+          main.innerHTML = `<div class="panel rounded-2xl p-8 max-w-lg mx-auto my-12 text-center space-y-2"><div class="text-2xl">🔒</div><h2 class="font-bold text-base">Доступ ограничен</h2><p class="text-xs" style="color: var(--text-muted);">Эта ссылка открывает только назначенный проект. Просмотр списка всех папок и создание новых проектов доступны только Главному.</p></div>`;
+          lucide.createIcons();
+          return;
+        }
         renderHomeFoldersHub(main);
       } else {
         document.getElementById('badgeTeamCount').textContent = folder.members.length;
@@ -4578,6 +4583,7 @@ create policy "public_hub_access" on hub_folders for all using (true) with check
        9. HOME HUB & LIMITLESS AI FOLDER WIZARD
     ========================================================================= */
     function renderHomeFoldersHub(container) {
+      if (sessionAccessMode !== 'director') return;
       const isDir = state.roleMode === 'director';
       container.innerHTML = `
         <div class="space-y-6 py-2">
@@ -4674,6 +4680,7 @@ create policy "public_hub_access" on hub_folders for all using (true) with check
     }
 
     function openNewFolderWizard() {
+      if (sessionAccessMode !== 'director') return;
       openModal(`
         <form id="folderWizardForm" class="space-y-4">
           <div class="flex items-center justify-between gap-2">
@@ -7252,6 +7259,7 @@ create policy "public_hub_access" on hub_folders for all using (true) with check
        14. AI THEME STUDIO MODAL + SHARE / AI KEY / GUIDE MODALS
     ========================================================================= */
     function openThemeModal() {
+      if (sessionAccessMode !== 'director') return;
       const folder = getActiveFolder(); if (!folder) return;
       ensureThemeFields(folder);
       const th = folder.theme;
@@ -7752,6 +7760,7 @@ create policy "public_hub_access" on hub_folders for all using (true) with check
     }
 
     function openExportSlidesModal() {
+      if (sessionAccessMode !== 'director') return;
       const folder = getActiveFolder();
       if (!folder) return;
       const opts = { incCover: true, incTeam: true, incTasks: true, incRoadmap: true, incSummary: true, transition: 'fade', roadmapFit: 'auto' };
@@ -7860,6 +7869,7 @@ create policy "public_hub_access" on hub_folders for all using (true) with check
     }
 
     function openShareModal() {
+      if (sessionAccessMode !== 'director') return;
       const isDir = state.roleMode === 'director';
       openModal(`
         <div class="space-y-4">
@@ -7982,6 +7992,7 @@ create policy "public_hub_access" on hub_folders for all using (true) with check
     }
 
     function openFolderShareModal(folderId) {
+      if (sessionAccessMode !== 'director') return;
       const f = state.folders.find(x => x.id === folderId) || getActiveFolder();
       if (!f) return;
       const isWorker = sessionAccessMode === 'work';
@@ -8043,6 +8054,7 @@ create policy "public_hub_access" on hub_folders for all using (true) with check
 
     function fallbackCopy(text) { const ta = document.createElement('textarea'); ta.value = text; document.body.appendChild(ta); ta.select(); try { document.execCommand('copy'); showToast(t('toastLinkCopied')); } catch (e) {} ta.remove(); }
     function toggleRoleMode() {
+      if (sessionAccessMode !== 'director') return;
       if (state.roleMode === 'director') { state.roleMode = 'member'; saveState(); renderAll(); return; }
       if (!state.directorPin) { state.roleMode = 'director'; saveState(); renderAll(); return; }
       openModal(`<form id="pinUnlockForm" class="space-y-3.5"><h3 class="font-bold text-base">${t('enterPinPrompt')}</h3><input id="pinUnlockInput" type="password" required class="w-full" placeholder="****" /><div class="flex justify-end gap-2"><button type="button" id="cancelPinBtn" class="px-4 py-2 rounded-lg card text-xs">${t('cancelBtn')}</button><button type="submit" class="btn-accent px-4 py-2 rounded-lg text-xs font-semibold">${t('switchToDirector')}</button></div></form>`);
