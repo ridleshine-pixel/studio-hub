@@ -1307,6 +1307,87 @@
       height: 100%;
       z-index: 1;
     }
+
+    /* === VOLUMETRIC 3D ARCHITECTURE UPGRADE (v15) === */
+    .app-shell {
+      perspective: 1600px;
+      transform-style: preserve-3d;
+    }
+    .panel {
+      position: relative;
+      transform-style: preserve-3d;
+      box-shadow:
+        0 18px 42px -12px rgba(0, 0, 0, 0.72),
+        0 4px 0 0 rgba(0, 0, 0, 0.42),
+        inset 0 1px 0 0 rgba(255, 255, 255, 0.14),
+        inset 0 -1px 0 0 rgba(0, 0, 0, 0.35),
+        0 0 28px -8px var(--accent-soft, rgba(56, 189, 248, 0.22));
+      transition: transform 0.28s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.28s ease, border-color 0.25s ease;
+    }
+    .panel::before {
+      content: '';
+      position: absolute;
+      inset: 0;
+      border-radius: inherit;
+      pointer-events: none;
+      background: linear-gradient(135deg, rgba(255, 255, 255, 0.09) 0%, transparent 42%, transparent 72%, rgba(255, 255, 255, 0.035) 100%);
+      z-index: 0;
+    }
+    .card {
+      position: relative;
+      transform-style: preserve-3d;
+      box-shadow:
+        0 10px 24px -8px rgba(0, 0, 0, 0.62),
+        0 3px 0 0 rgba(0, 0, 0, 0.38),
+        inset 0 1px 0 0 rgba(255, 255, 255, 0.11);
+      transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.22s ease, border-color 0.22s ease;
+    }
+    button.card:hover, [data-open-folder]:hover, #homeNewFolderCard:hover {
+      transform: translateY(-3px) translateZ(10px);
+      box-shadow:
+        0 18px 34px -10px rgba(0, 0, 0, 0.75),
+        0 5px 0 0 rgba(0, 0, 0, 0.42),
+        0 0 22px -4px var(--glow, rgba(56, 189, 248, 0.45)),
+        inset 0 1px 0 0 rgba(255, 255, 255, 0.22);
+    }
+    button.card:active, .btn-accent:active, .tab-btn:active {
+      transform: translateY(1px) scale(0.985);
+    }
+    .btn-accent {
+      box-shadow:
+        0 8px 20px -4px var(--glow, rgba(56, 189, 248, 0.48)),
+        0 3px 0 0 rgba(0, 0, 0, 0.42),
+        inset 0 1px 0 0 rgba(255, 255, 255, 0.32);
+      transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.2s ease, filter 0.2s ease;
+    }
+    .btn-accent:hover {
+      transform: translateY(-2px) translateZ(8px);
+      box-shadow:
+        0 14px 28px -4px var(--glow, rgba(56, 189, 248, 0.65)),
+        0 4px 0 0 rgba(0, 0, 0, 0.45),
+        inset 0 1px 0 0 rgba(255, 255, 255, 0.42);
+    }
+    .tab-btn {
+      box-shadow: 0 4px 12px -4px rgba(0, 0, 0, 0.45), inset 0 1px 0 0 rgba(255, 255, 255, 0.1);
+      transition: transform 0.2s ease, box-shadow 0.2s ease, background 0.2s ease;
+    }
+    .tab-btn:hover {
+      transform: translateY(-2px);
+      box-shadow: 0 10px 20px -6px rgba(0, 0, 0, 0.6), 0 0 16px -4px var(--glow, rgba(56, 189, 248, 0.4));
+    }
+    header.panel {
+      box-shadow:
+        0 14px 36px -10px rgba(0, 0, 0, 0.78),
+        0 2px 0 0 rgba(255, 255, 255, 0.06),
+        inset 0 -1px 0 0 var(--accent-soft, rgba(56, 189, 248, 0.22));
+    }
+    .rm3d-viewport-shell {
+      box-shadow:
+        0 26px 60px -14px rgba(0, 0, 0, 0.85),
+        0 6px 0 0 rgba(0, 0, 0, 0.5),
+        0 0 38px -10px var(--glow, rgba(56, 189, 248, 0.42)),
+        inset 0 1px 0 0 rgba(255, 255, 255, 0.18);
+    }
   </style>
 </head>
 <body>
@@ -2854,15 +2935,28 @@ create policy "public_hub_access" on hub_folders for all using (true) with check
     async function cloudFetchFolders(singleFolderId) {
       const cfg = getCloudConfig();
       if (!cfg) return null;
-      try {
-        const filter = singleFolderId ? `?id=eq.${encodeURIComponent(singleFolderId)}&select=id,data` : `?select=id,data&order=updated_at.desc`;
-        const resp = await fetch(`${cfg.url}/rest/v1/hub_folders${filter}`, {
-          headers: buildCloudHeaders(cfg)
-        });
-        if (!resp.ok) return null;
-        const rows = await resp.json();
-        return Array.isArray(rows) ? rows.map(r => r.data).filter(Boolean) : null;
-      } catch (e) { return null; }
+      const filter = singleFolderId
+        ? `?id=eq.${encodeURIComponent(singleFolderId)}&select=id,data`
+        : `?select=id,data&order=updated_at.desc`;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const resp = await fetch(`${cfg.url}/rest/v1/hub_folders${filter}`, {
+            method: 'GET',
+            cache: 'no-store',
+            headers: buildCloudHeaders(cfg, { 'Cache-Control': 'no-cache' })
+          });
+          if (!resp.ok) {
+            if (attempt === 0) { await new Promise(r => setTimeout(r, 350)); continue; }
+            return null;
+          }
+          const rows = await resp.json();
+          return Array.isArray(rows) ? rows.map(r => r.data).filter(Boolean) : null;
+        } catch (e) {
+          if (attempt === 0) { await new Promise(r => setTimeout(r, 350)); continue; }
+          return null;
+        }
+      }
+      return null;
     }
 
     async function cloudUpsertFolder(folder) {
@@ -2871,9 +2965,10 @@ create policy "public_hub_access" on hub_folders for all using (true) with check
       try {
         const resp = await fetch(`${cfg.url}/rest/v1/hub_folders`, {
           method: 'POST',
+          cache: 'no-store',
           headers: buildCloudHeaders(cfg, {
             'Content-Type': 'application/json',
-            'Prefer': 'resolution=merge-duplicates'
+            'Prefer': 'resolution=merge-duplicates,return=minimal'
           }),
           body: JSON.stringify({ id: folder.id, data: folder, updated_at: new Date().toISOString() })
         });
@@ -2998,29 +3093,92 @@ create policy "public_hub_access" on hub_folders for all using (true) with check
     let memberLevelFilter = 'all';
     let dragTaskId = null;
 
+    let sharedCloudFolderId = null;
+
     async function loadStateAsync() {
-      // 0. Check Live Cloud Share URL (?cloud=FOLDER_ID&mode=view|work)
+      // 0. Check Live Cloud Share URL (?cloud=FOLDER_ID&mode=view|work|admin OR ?mode=admin)
       try {
         const params = new URLSearchParams(window.location.search);
         const cloudId = params.get('cloud');
-        const cloudMode = params.get('mode');
+        const cloudMode = (params.get('mode') || '').toLowerCase();
         const urlOverride = params.get('su');
         const keyOverride = params.get('sk');
+
+        // 0A. ADMIN FULL-ACCESS LINK (?mode=admin or ?cloud=FOLDER_ID&mode=admin)
+        if (cloudMode === 'admin') {
+          state = createDefaultState();
+          if (urlOverride) state.cloudUrl = decodeURIComponent(urlOverride);
+          if (keyOverride) state.cloudKey = decodeURIComponent(keyOverride);
+          sessionAccessMode = 'director';
+          state.roleMode = 'director';
+          const allRows = await cloudFetchFolders(null);
+          if (allRows && allRows.length > 0) {
+            state.folders = allRows;
+            state.folders.forEach(f => { ensureFolderDays(f); ensureThemeFields(f); });
+          } else if (cloudId) {
+            const one = await cloudFetchFolders(cloudId);
+            if (one && one.length > 0) {
+              state.folders = one;
+              ensureFolderDays(one[0]); ensureThemeFields(one[0]);
+            }
+          }
+          if (cloudId && state.folders.some(f => f.id === cloudId)) {
+            state.activeFolderId = cloudId;
+            state.view = 'folder';
+            state.activeTab = 'roadmap';
+          } else if (cloudId) {
+            sharedCloudFolderId = cloudId;
+            const one = await cloudFetchFolders(cloudId);
+            if (one && one.length > 0) {
+              state.folders.unshift(one[0]);
+              state.activeFolderId = one[0].id;
+              state.view = 'folder';
+              state.activeTab = 'roadmap';
+            } else {
+              state.view = 'home';
+            }
+          } else {
+            state.view = 'home';
+          }
+          try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch (e) {}
+          idbSave(state);
+          return;
+        }
+
+        // 0B. SHARED VIEW / WORK LINKS (?cloud=FOLDER_ID&mode=view|work)
         if (cloudId && (cloudMode === 'view' || cloudMode === 'work')) {
+          sharedCloudFolderId = cloudId;
           state = createDefaultState();
           if (urlOverride) state.cloudUrl = decodeURIComponent(urlOverride);
           if (keyOverride) state.cloudKey = decodeURIComponent(keyOverride);
           sessionAccessMode = cloudMode;
+          state.roleMode = 'member';
+          state.view = 'folder';
+          state.activeFolderId = cloudId;
+          state.activeTab = cloudMode === 'view' ? 'roadmap' : 'tasks';
           const rows = await cloudFetchFolders(cloudId);
           if (rows && rows.length > 0) {
             state.folders = [rows[0]];
             state.activeFolderId = rows[0].id;
-            state.view = 'folder';
-            state.activeTab = cloudMode === 'view' ? 'roadmap' : 'tasks';
-            state.roleMode = 'member';
             ensureFolderDays(rows[0]);
+            ensureThemeFields(rows[0]);
             return;
           }
+          // Fallback: try fetching all rows in case of encoding/filter edge case and matching id
+          const allRows = await cloudFetchFolders(null);
+          if (allRows && allRows.length > 0) {
+            const match = allRows.find(f => f && f.id === cloudId);
+            if (match) {
+              state.folders = [match];
+              state.activeFolderId = match.id;
+              ensureFolderDays(match);
+              ensureThemeFields(match);
+              return;
+            }
+          }
+          // Keep state locked cleanly to cloudId so polling & Retry button can immediately recover!
+          state.folders = [];
+          return;
         }
       } catch (e) {}
 
@@ -3108,10 +3266,15 @@ create policy "public_hub_access" on hub_folders for all using (true) with check
     }
 
     let cloudSaveTimer = null;
+    let cloudSavingInFlight = false;
     function scheduleCloudSave(folder) {
       if (!getCloudConfig() || !folder) return;
       if (cloudSaveTimer) clearTimeout(cloudSaveTimer);
-      cloudSaveTimer = setTimeout(() => { cloudUpsertFolder(folder); }, 450);
+      cloudSaveTimer = setTimeout(async () => {
+        cloudSaveTimer = null;
+        cloudSavingInFlight = true;
+        try { await cloudUpsertFolder(folder); } finally { cloudSavingInFlight = false; }
+      }, 400);
     }
 
     function saveState() {
@@ -4563,8 +4726,38 @@ create policy "public_hub_access" on hub_folders for all using (true) with check
       const main = document.getElementById('mainContent');
       if (!inFolder) {
         if (isRestricted) {
-          main.innerHTML = `<div class="panel rounded-2xl p-8 max-w-lg mx-auto my-12 text-center space-y-2"><div class="text-2xl">🔒</div><h2 class="font-bold text-base">Доступ ограничен</h2><p class="text-xs" style="color: var(--text-muted);">Эта ссылка открывает только назначенный проект. Просмотр списка всех папок и создание новых проектов доступны только Главному.</p></div>`;
-          lucide.createIcons();
+          main.innerHTML = `
+            <div class="panel rounded-2xl p-8 max-w-lg mx-auto my-12 text-center space-y-3">
+              <div class="text-3xl">☁️</div>
+              <h2 class="font-bold text-base">${sharedCloudFolderId ? 'Синхронизация проекта из облака...' : 'Доступ ограничен'}</h2>
+              <p class="text-xs leading-relaxed" style="color: var(--text-muted);">
+                ${sharedCloudFolderId
+                  ? 'Если автор только что создал проект или вы открыли ссылку на новом устройстве, нажмите «Обновить» — проект загрузится сразу из облака Supabase.'
+                  : 'Эта ссылка открывает только назначенный проект. Просмотр всех папок доступен только Главному.'}
+              </p>
+              ${sharedCloudFolderId ? `<button id="retryCloudLoadBtn" type="button" class="btn-accent px-5 py-2 rounded-xl text-xs font-bold">🔄 Загрузить проект из облака</button>` : ''}
+            </div>`;
+          if (typeof lucide !== 'undefined') lucide.createIcons();
+          const retryBtn = document.getElementById('retryCloudLoadBtn');
+          if (retryBtn) {
+            retryBtn.addEventListener('click', async () => {
+              retryBtn.disabled = true;
+              retryBtn.textContent = '⏳ Загрузка...';
+              const rows = await cloudFetchFolders(sharedCloudFolderId);
+              if (rows && rows.length > 0) {
+                state.folders = [rows[0]];
+                state.activeFolderId = rows[0].id;
+                state.view = 'folder';
+                ensureFolderDays(rows[0]);
+                ensureThemeFields(rows[0]);
+                renderAll();
+              } else {
+                retryBtn.disabled = false;
+                retryBtn.textContent = '🔄 Попробовать снова';
+                showToast('Проект ещё не найден в облаке — попросите Главного нажать «Поделиться» ещё раз');
+              }
+            });
+          }
           return;
         }
         renderHomeFoldersHub(main);
@@ -6646,14 +6839,28 @@ create policy "public_hub_access" on hub_folders for all using (true) with check
           const col = node.completed ? '#34d399' : (pct > 0 ? accent2 : accent);
           const r = Math.max(15, Math.min(28, 22 * pr.scale));
 
-          // Volumetric light pillar down to floor
+          // Volumetric light pillar + 3D holographic landing pedestal on the terrain floor!
           if (fl) {
             const pGrad = ctx.createLinearGradient(pr.sx, pr.sy, fl.sx, fl.sy);
-            pGrad.addColorStop(0, col + '88');
+            pGrad.addColorStop(0, col + '99');
             pGrad.addColorStop(1, 'transparent');
             ctx.strokeStyle = pGrad;
             ctx.lineWidth = Math.max(2, 6 * pr.scale);
             ctx.beginPath(); ctx.moveTo(pr.sx, pr.sy); ctx.lineTo(fl.sx, fl.sy); ctx.stroke();
+
+            const pedR = Math.max(12, 24 * fl.scale);
+            ctx.save();
+            ctx.strokeStyle = col + '77';
+            ctx.fillStyle = col + '18';
+            ctx.lineWidth = 1.5;
+            ctx.beginPath();
+            ctx.ellipse(fl.sx, fl.sy, pedR, pedR * 0.42, 0, 0, Math.PI * 2);
+            ctx.fill(); ctx.stroke();
+            ctx.beginPath();
+            ctx.ellipse(fl.sx, fl.sy, pedR * 1.45, pedR * 0.6, 0, 0, Math.PI * 2);
+            ctx.strokeStyle = col + '33';
+            ctx.stroke();
+            ctx.restore();
           }
 
           // Pulsing 3D Halo Ring
@@ -7970,14 +8177,31 @@ create policy "public_hub_access" on hub_folders for all using (true) with check
       document.getElementById('switchModeBtn').addEventListener('click', () => { closeModal(); toggleRoleMode(); });
     }
 
-    function buildFolderShareUrl(folderId, mode) {
+    async function buildFolderShareUrl(folderId, mode) {
       const f = state.folders.find(x => x.id === folderId) || getActiveFolder();
-      if (!f) return null;
       const cfg = getCloudConfig();
       const base = window.location.href.split('#')[0].split('?')[0];
+      if (mode === 'admin_all' && cfg) {
+        for (const folderItem of state.folders) {
+          await cloudUpsertFolder(folderItem);
+        }
+        const extra = (DEFAULT_CLOUD_CONFIG.url && DEFAULT_CLOUD_CONFIG.key)
+          ? ''
+          : `&su=${encodeURIComponent(cfg.url)}&sk=${encodeURIComponent(cfg.key)}`;
+        return `${base}?mode=admin${extra}`;
+      }
+      if (!f) return null;
       if (cfg) {
-        cloudUpsertFolder(f);
-        // If keys are embedded in DEFAULT_CLOUD_CONFIG, URL is super clean & short; otherwise include params
+        // CRITICAL: Await cloud upsert BEFORE returning link so other devices immediately see the folder!
+        const ok = await cloudUpsertFolder(f);
+        if (mode === 'admin') {
+          for (const folderItem of state.folders) {
+            if (folderItem.id !== f.id) cloudUpsertFolder(folderItem);
+          }
+        }
+        if (!ok) {
+          showToast('⚠️ Не удалось загрузить в облако — проверьте интернет');
+        }
         const extra = (DEFAULT_CLOUD_CONFIG.url && DEFAULT_CLOUD_CONFIG.key)
           ? ''
           : `&su=${encodeURIComponent(cfg.url)}&sk=${encodeURIComponent(cfg.key)}`;
@@ -7995,9 +8219,10 @@ create policy "public_hub_access" on hub_folders for all using (true) with check
       if (sessionAccessMode !== 'director') return;
       const f = state.folders.find(x => x.id === folderId) || getActiveFolder();
       if (!f) return;
-      const isWorker = sessionAccessMode === 'work';
+      // Immediately push latest folder snapshot to Supabase in background as soon as modal opens
+      if (getCloudConfig()) cloudUpsertFolder(f);
       openModal(`
-        <div class="space-y-4">
+        <div class="space-y-3.5">
           <div class="flex items-center gap-2">
             <i data-lucide="link-2" class="w-5 h-5" style="color: var(--accent-2);"></i>
             <h3 class="font-bold text-base">${t('folderShareTitle')}: ${escapeHtml(f.name)}</h3>
@@ -8007,36 +8232,57 @@ create policy "public_hub_access" on hub_folders for all using (true) with check
 
           <div class="card rounded-xl p-3.5 space-y-2">
             <div class="font-bold text-xs flex items-center gap-1.5">👁 ${t('viewLinkTitle')}</div>
-            <p class="text-[11px]" style="color: var(--text-muted);">${t('viewLinkDesc')}</p>
-            <button id="copyFolderViewBtn" class="btn-accent w-full py-2 rounded-lg text-xs font-semibold">${isWorker ? t('copyBackReportBtn') : t('copyViewLinkBtn')}</button>
+            <p class="text-[11px]" style="color: var(--text-muted);">Только просмотр этой папки с любого устройства (редактирование, дизайн, слайды и «Все папки» скрыты).</p>
+            <button id="copyFolderViewBtn" class="btn-accent w-full py-2 rounded-lg text-xs font-semibold">${t('copyViewLinkBtn')}</button>
           </div>
 
-          ${isWorker ? '' : `
           <div class="card rounded-xl p-3.5 space-y-2">
             <div class="font-bold text-xs flex items-center gap-1.5">🛠 ${t('workLinkTitle')}</div>
-            <p class="text-[11px]" style="color: var(--text-muted);">${t('workLinkDesc')}</p>
+            <p class="text-[11px]" style="color: var(--text-muted);">Редактирование задач и дорожной карты внутри этой папки с любого устройства (без доступа ко «Всем папкам», дизайну и ссылкам).</p>
             <button id="copyFolderWorkBtn" class="card w-full py-2 rounded-lg text-xs font-semibold accent-pill">${t('copyWorkLinkBtn')}</button>
-          </div>`}
+          </div>
+
+          <div class="card rounded-xl p-3.5 space-y-2 border border-amber-400/40" style="background: rgba(245, 158, 11, 0.08);">
+            <div class="font-bold text-xs flex items-center gap-1.5 text-amber-300">👑 Ссылка для Админа (Полный доступ)</div>
+            <p class="text-[11px]" style="color: var(--text-muted);">Для переноса полного доступа Главного на ваш телефон или другой ПК: открывает все папки, дизайн, экспорт и живое облако.</p>
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <button id="copyFolderAdminBtn" class="card w-full py-2 px-3 rounded-lg text-xs font-bold text-amber-200 border border-amber-400/50">👑 Админ (эта папка)</button>
+              <button id="copyHubAdminBtn" class="card w-full py-2 px-3 rounded-lg text-xs font-bold text-amber-200 border border-amber-400/50">👑 Админ (все папки)</button>
+            </div>
+          </div>
 
           <div class="flex justify-end"><button id="closeFolderShareBtn" class="px-4 py-1.5 rounded-lg card text-xs">${t('closeBtn')}</button></div>
         </div>
       `);
       document.getElementById('closeFolderShareBtn').addEventListener('click', closeModal);
-      document.getElementById('copyFolderViewBtn').addEventListener('click', () => {
-        const url = buildFolderShareUrl(f.id, 'view');
-        if (!url) { showToast(t('toastLinkTooLarge')); return; }
-        if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(url).then(() => showToast(t('viewLinkCopied'))).catch(() => fallbackCopy(url));
-        else fallbackCopy(url);
-      });
-      const wBtn = document.getElementById('copyFolderWorkBtn');
-      if (wBtn) {
-        wBtn.addEventListener('click', () => {
-          const url = buildFolderShareUrl(f.id, 'work');
+
+      const copyWithSync = async (btnEl, mode, toastMsg) => {
+        const origText = btnEl.textContent;
+        btnEl.disabled = true;
+        btnEl.textContent = '☁️ Сохраняем в облако...';
+        try {
+          const url = await buildFolderShareUrl(f.id, mode);
           if (!url) { showToast(t('toastLinkTooLarge')); return; }
-          if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(url).then(() => showToast(t('workLinkCopied'))).catch(() => fallbackCopy(url));
-          else fallbackCopy(url);
-        });
-      }
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            await navigator.clipboard.writeText(url).catch(() => fallbackCopy(url));
+          } else {
+            fallbackCopy(url);
+          }
+          showToast(toastMsg);
+        } finally {
+          btnEl.disabled = false;
+          btnEl.textContent = origText;
+        }
+      };
+
+      const vBtn = document.getElementById('copyFolderViewBtn');
+      if (vBtn) vBtn.addEventListener('click', () => copyWithSync(vBtn, 'view', t('viewLinkCopied')));
+      const wBtn = document.getElementById('copyFolderWorkBtn');
+      if (wBtn) wBtn.addEventListener('click', () => copyWithSync(wBtn, 'work', t('workLinkCopied')));
+      const aBtn = document.getElementById('copyFolderAdminBtn');
+      if (aBtn) aBtn.addEventListener('click', () => copyWithSync(aBtn, 'admin', '👑 Ссылка Админа (полный доступ) скопирована!'));
+      const hBtn = document.getElementById('copyHubAdminBtn');
+      if (hBtn) hBtn.addEventListener('click', () => copyWithSync(hBtn, 'admin_all', '👑 Ссылка Админа на все папки скопирована!'));
     }
 
     function openGuideModal() {
@@ -8139,36 +8385,55 @@ create policy "public_hub_access" on hub_folders for all using (true) with check
       startGlobalTimer();
       await syncFromCloudIfConfigured();
       setInterval(async () => {
-        if (!getCloudConfig() || cloudSaveTimer) return;
+        if (!getCloudConfig() || cloudSaveTimer || cloudSavingInFlight) return;
         const modalEl = document.getElementById('modalRoot');
         if (modalEl && !modalEl.classList.contains('hidden')) return;
         try {
           if (sessionAccessMode === 'view' || sessionAccessMode === 'work') {
-            const rows = await cloudFetchFolders(state.activeFolderId);
+            const targetId = sharedCloudFolderId || state.activeFolderId;
+            if (!targetId) return;
+            const rows = await cloudFetchFolders(targetId);
             if (rows && rows.length > 0) {
               const cur = state.folders[0];
               if (!cur || JSON.stringify(cur) !== JSON.stringify(rows[0])) {
                 state.folders = [rows[0]];
+                state.activeFolderId = rows[0].id;
+                state.view = 'folder';
                 ensureFolderDays(rows[0]);
                 ensureThemeFields(rows[0]);
                 renderAll();
               }
             }
-          } else if (sessionAccessMode === 'director' && state.view === 'folder' && state.activeFolderId) {
-            const rows = await cloudFetchFolders(state.activeFolderId);
-            if (rows && rows.length > 0) {
-              const idx = state.folders.findIndex(f => f.id === state.activeFolderId);
-              if (idx !== -1 && JSON.stringify(state.folders[idx]) !== JSON.stringify(rows[0])) {
-                state.folders[idx] = rows[0];
-                ensureFolderDays(rows[0]);
-                ensureThemeFields(rows[0]);
+          } else if (sessionAccessMode === 'director') {
+            if (state.view === 'folder' && state.activeFolderId) {
+              const rows = await cloudFetchFolders(state.activeFolderId);
+              if (rows && rows.length > 0) {
+                const idx = state.folders.findIndex(f => f.id === state.activeFolderId);
+                if (idx === -1) {
+                  state.folders.unshift(rows[0]);
+                  ensureFolderDays(rows[0]); ensureThemeFields(rows[0]);
+                  renderAll();
+                } else if (JSON.stringify(state.folders[idx]) !== JSON.stringify(rows[0])) {
+                  state.folders[idx] = rows[0];
+                  ensureFolderDays(rows[0]); ensureThemeFields(rows[0]);
+                  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch (e) {}
+                  idbSave(state);
+                  renderAll();
+                }
+              }
+            } else if (state.view === 'home') {
+              const allRows = await cloudFetchFolders(null);
+              if (allRows && allRows.length > 0 && JSON.stringify(state.folders) !== JSON.stringify(allRows)) {
+                state.folders = allRows;
+                state.folders.forEach(f => { ensureFolderDays(f); ensureThemeFields(f); });
                 try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch (e) {}
+                idbSave(state);
                 renderAll();
               }
             }
           }
         } catch (e) {}
-      }, 8000);
+      }, 4500);
     }
 
     window.addEventListener('DOMContentLoaded', initApp);
