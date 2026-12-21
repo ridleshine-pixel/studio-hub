@@ -1342,14 +1342,6 @@
         inset 0 1px 0 0 rgba(255, 255, 255, 0.11);
       transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.22s ease, border-color 0.22s ease;
     }
-    button.card:hover, [data-open-folder]:hover, #homeNewFolderCard:hover {
-      transform: translateY(-3px) translateZ(10px);
-      box-shadow:
-        0 18px 34px -10px rgba(0, 0, 0, 0.75),
-        0 5px 0 0 rgba(0, 0, 0, 0.42),
-        0 0 22px -4px var(--glow, rgba(56, 189, 248, 0.45)),
-        inset 0 1px 0 0 rgba(255, 255, 255, 0.22);
-    }
     button.card:active, .btn-accent:active, .tab-btn:active {
       transform: translateY(1px) scale(0.985);
     }
@@ -1360,20 +1352,30 @@
         inset 0 1px 0 0 rgba(255, 255, 255, 0.32);
       transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.2s ease, filter 0.2s ease;
     }
-    .btn-accent:hover {
-      transform: translateY(-2px) translateZ(8px);
-      box-shadow:
-        0 14px 28px -4px var(--glow, rgba(56, 189, 248, 0.65)),
-        0 4px 0 0 rgba(0, 0, 0, 0.45),
-        inset 0 1px 0 0 rgba(255, 255, 255, 0.42);
-    }
     .tab-btn {
       box-shadow: 0 4px 12px -4px rgba(0, 0, 0, 0.45), inset 0 1px 0 0 rgba(255, 255, 255, 0.1);
       transition: transform 0.2s ease, box-shadow 0.2s ease, background 0.2s ease;
     }
-    .tab-btn:hover {
-      transform: translateY(-2px);
-      box-shadow: 0 10px 20px -6px rgba(0, 0, 0, 0.6), 0 0 16px -4px var(--glow, rgba(56, 189, 248, 0.4));
+    @media (hover: hover) and (pointer: fine) {
+      button.card:hover, [data-open-folder]:hover, #homeNewFolderCard:hover {
+        transform: translateY(-2px);
+        box-shadow:
+          0 18px 34px -10px rgba(0, 0, 0, 0.75),
+          0 5px 0 0 rgba(0, 0, 0, 0.42),
+          0 0 22px -4px var(--glow, rgba(56, 189, 248, 0.45)),
+          inset 0 1px 0 0 rgba(255, 255, 255, 0.22);
+      }
+      .btn-accent:hover {
+        transform: translateY(-2px);
+        box-shadow:
+          0 14px 28px -4px var(--glow, rgba(56, 189, 248, 0.65)),
+          0 4px 0 0 rgba(0, 0, 0, 0.45),
+          inset 0 1px 0 0 rgba(255, 255, 255, 0.42);
+      }
+      .tab-btn:hover {
+        transform: translateY(-2px);
+        box-shadow: 0 10px 20px -6px rgba(0, 0, 0, 0.6), 0 0 16px -4px var(--glow, rgba(56, 189, 248, 0.4));
+      }
     }
     header.panel {
       box-shadow:
@@ -3290,28 +3292,52 @@ create policy "public_hub_access" on hub_folders for all using (true) with check
 
     async function syncFromCloudIfConfigured() {
       if (sessionAccessMode !== 'director' || !getCloudConfig()) return;
+      if (cloudSaveTimer || cloudSavingInFlight || (Date.now() - lastLocalEditTime < 8000)) return;
+      const epochBefore = localEditEpoch;
       const remoteFolders = await cloudFetchFolders(null);
+      if (localEditEpoch !== epochBefore || cloudSaveTimer || cloudSavingInFlight || (Date.now() - lastLocalEditTime < 8000)) return;
       if (remoteFolders && remoteFolders.length > 0) {
-        const remoteMap = new Map(remoteFolders.map(f => [f.id, f]));
-        const localOnly = (state.folders || []).filter(f => f && f.id && !remoteMap.has(f.id));
-        state.folders = [...remoteFolders, ...localOnly];
-        // Push any local-only folders up to Supabase so they become available on all devices
+        const localMap = new Map((state.folders || []).filter(f => f && f.id).map(f => [f.id, f]));
+        const merged = remoteFolders.map(rf => {
+          const lf = localMap.get(rf.id);
+          if (lf && Number(lf._updatedAt || 0) > Number(rf._updatedAt || 0)) {
+            cloudUpsertFolder(lf);
+            return lf;
+          }
+          return rf;
+        });
+        const remoteIds = new Set(remoteFolders.map(f => f.id));
+        const localOnly = (state.folders || []).filter(f => f && f.id && !remoteIds.has(f.id));
         localOnly.forEach(f => cloudUpsertFolder(f));
+        const nextFolders = [...merged, ...localOnly];
+        const changed = JSON.stringify(state.folders) !== JSON.stringify(nextFolders);
+        state.folders = nextFolders;
         if (!state.folders.some(f => f.id === state.activeFolderId)) {
           state.activeFolderId = state.folders[0].id;
         }
         state.folders.forEach(f => { ensureFolderDays(f); ensureThemeFields(f); });
         try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch (e) {}
         idbSave(state);
-        renderAll();
+        if (changed) renderAll();
       } else if (state.folders && state.folders.length > 0) {
-        // Cloud table is empty: push existing local folders up so share links work immediately!
         state.folders.forEach(f => cloudUpsertFolder(f));
       }
     }
 
     let cloudSaveTimer = null;
     let cloudSavingInFlight = false;
+    let localEditEpoch = 0;
+    let lastLocalEditTime = 0;
+
+    function isRemoteFolderNewer(localF, remoteF) {
+      if (!remoteF) return false;
+      if (!localF) return true;
+      const localTs = Number(localF._updatedAt || 0);
+      const remoteTs = Number(remoteF._updatedAt || 0);
+      if (localTs > 0 && remoteTs < localTs) return false;
+      return JSON.stringify(localF) !== JSON.stringify(remoteF);
+    }
+
     function scheduleCloudSave(folder) {
       if (!getCloudConfig() || !folder) return;
       if (cloudSaveTimer) clearTimeout(cloudSaveTimer);
@@ -3319,12 +3345,15 @@ create policy "public_hub_access" on hub_folders for all using (true) with check
         cloudSaveTimer = null;
         cloudSavingInFlight = true;
         try { await cloudUpsertFolder(folder); } finally { cloudSavingInFlight = false; }
-      }, 400);
+      }, 150);
     }
 
     function saveState() {
       if (sessionAccessMode === 'view') return;
+      localEditEpoch++;
+      lastLocalEditTime = Date.now();
       const activeF = getActiveFolder();
+      if (activeF) activeF._updatedAt = lastLocalEditTime;
       if (sessionAccessMode === 'work') {
         try { localStorage.setItem('studio_hub_work_session_' + state.activeFolderId, JSON.stringify(state.folders[0])); } catch (e) {}
         if (activeF) scheduleCloudSave(activeF);
@@ -3341,6 +3370,11 @@ create policy "public_hub_access" on hub_folders for all using (true) with check
     function t(key) { return (I18N[state.lang] && I18N[state.lang][key]) || I18N.ru[key] || key; }
     function ensureFolderDays(folder) {
       if (!folder) return;
+      if (!Array.isArray(folder.tasks)) folder.tasks = [];
+      if (!Array.isArray(folder.members)) folder.members = [];
+      if (!Array.isArray(folder.milestones)) folder.milestones = [];
+      if (!Array.isArray(folder.decisions)) folder.decisions = [];
+      if (!Array.isArray(folder.trophies)) folder.trophies = [];
       if (!Array.isArray(folder.customColumns)) folder.customColumns = [];
       if (!Array.isArray(folder.days) || folder.days.length === 0) {
         folder.days = [{ id: 'day_1', num: 1, title: state.lang === 'ru' ? 'День 1' : 'Day 1', date: new Date().toISOString().slice(0, 10) }];
@@ -4237,7 +4271,7 @@ create policy "public_hub_access" on hub_folders for all using (true) with check
     // WHOLE-SITE INTERACTIVE 3D TILT FOR CARDS & PANELS (HOME HUB + ALL TABS)
     function attach3DTiltEffects(root) {
       if (!root) return;
-      root.querySelectorAll('.panel, [data-open-folder], #homeNewFolderCard').forEach(el => {
+      root.querySelectorAll('[data-open-folder], #homeNewFolderCard').forEach(el => {
         if (el.dataset.tiltBound || el.classList.contains('rm3d-viewport-shell')) return;
         el.dataset.tiltBound = '1';
         el.classList.add('tilt-3d-card');
@@ -4638,12 +4672,14 @@ create policy "public_hub_access" on hub_folders for all using (true) with check
       if (!root) return;
       root.className = 'modal-backdrop';
       root.innerHTML = `<div class="panel rounded-2xl w-full ${maxWidthClass} max-h-[90vh] overflow-y-auto p-5 pt-6 shadow-2xl relative" onclick="event.stopPropagation()"><button type="button" class="modal-close-x" id="globalModalCloseX" aria-label="Закрыть" title="Закрыть (Esc)">&times;</button>${htmlContent}</div>`;
-      root.onclick = closeModal;
+      let backdropMouseDown = false;
+      root.onmousedown = (e) => { backdropMouseDown = (e.target === root); };
+      root.onclick = (e) => { if (backdropMouseDown && e.target === root) closeModal(); backdropMouseDown = false; };
       const xBtn = document.getElementById('globalModalCloseX');
       if (xBtn) xBtn.addEventListener('click', closeModal);
       if (window.lucide) lucide.createIcons();
     }
-    function closeModal() { const root = document.getElementById('modalRoot'); if (!root) return; root.className = 'hidden'; root.innerHTML = ''; root.onclick = null; }
+    function closeModal() { const root = document.getElementById('modalRoot'); if (!root) return; root.className = 'hidden'; root.innerHTML = ''; root.onmousedown = null; root.onclick = null; }
     function confirmDelete(itemLabel, onConfirm) {
       if (state.roleMode !== 'director') { showToast(t('deleteLockedToast')); return; }
       openModal(`
@@ -5293,9 +5329,9 @@ create policy "public_hub_access" on hub_folders for all using (true) with check
     ========================================================================= */
     function renderTasksTab(container, folder) {
       ensureFolderDays(folder);
-      const canManage = sessionAccessMode === 'director';
       const canExecute = sessionAccessMode === 'director' || sessionAccessMode === 'work';
-      const isDir = canManage && state.roleMode === 'director';
+      const canManage = canExecute;
+      const isDir = sessionAccessMode === 'director' && state.roleMode === 'director';
       const sortedMembers = [...folder.members].sort((a, b) => a.order - b.order);
       const dayScoped = folder.activeDayId === 'all'
         ? folder.tasks
@@ -5509,9 +5545,9 @@ create policy "public_hub_access" on hub_folders for all using (true) with check
         });
       });
       container.querySelectorAll('[data-quick-assign]').forEach(sel => {
-        if (sessionAccessMode !== 'director') sel.disabled = true;
+        if (sessionAccessMode === 'view') sel.disabled = true;
         sel.addEventListener('change', () => {
-          if (sessionAccessMode !== 'director') return;
+          if (sessionAccessMode === 'view') return;
           const tk = folder.tasks.find(x => x.id === sel.dataset.quickAssign); if (!tk) return;
           const val = sel.value;
           if (val === '__team') { tk.type = 'team'; tk.assigneeId = ''; saveState(); renderAll(); }
@@ -5544,7 +5580,7 @@ create policy "public_hub_access" on hub_folders for all using (true) with check
         });
       });
       container.querySelectorAll('[data-edit-task]').forEach(btn => {
-        if (sessionAccessMode !== 'director') { btn.classList.add('hidden'); return; }
+        if (sessionAccessMode === 'view') { btn.classList.add('hidden'); return; }
         btn.addEventListener('click', () => openTaskModal(btn.dataset.editTask, null));
       });
       container.querySelectorAll('[data-delete-task]').forEach(btn => {
@@ -5600,94 +5636,27 @@ create policy "public_hub_access" on hub_folders for all using (true) with check
       const levelRank = { intern: 1, junior: 2, middle: 3, senior: 4, lead: 5 }[member.level] || 3;
 
       const isOverloaded = projectedMin > capMin || projectedCount > capCount;
-      const isSkillStretch = diff.score >= 3 && levelRank <= 2;
-
-      if (!isOverloaded && !isSkillStretch) {
-        onConfirmAssign(memberId);
-        return;
-      }
-
-      const bestAlt = findBestAlternativeMember(folder, dayId, memberId, taskTitle, excludeTaskId);
-      const lvObj = SKILL_LEVELS.find(x => x.id === member.level) || SKILL_LEVELS[2];
-
-      let reasons = [];
-      if (projectedCount > capCount) reasons.push(`На «${dayTitle}» у участника станет ${projectedCount} активн. задач (рекомендуемый лимит для ${lvObj.ru}: до ${capCount}).`);
-      if (projectedMin > capMin) reasons.push(`Суммарное время на «${dayTitle}» составит ${projectedMin} мин (~${(projectedMin/60).toFixed(1)} ч) при норме ${capMin} мин.`);
-      if (isSkillStretch) reasons.push(`Задача «${taskTitle}» оценена как сложная (${diff.labelRu}), а текущий уровень участника — ${lvObj.ru}.`);
-
-      // Render Smart Warning Modal immediately (and optionally enrich with Live Gemini AI!)
-      openModal(`
-        <div class="space-y-4">
-          <div class="flex items-center gap-2 text-amber-400">
-            <i data-lucide="brain-circuit" class="w-5 h-5"></i>
-            <h3 class="font-bold text-base">${t('aiCheckTitle')}</h3>
-          </div>
-
-          <div class="card rounded-xl p-3.5 space-y-2 border-amber-500/40">
-            <div class="text-xs font-bold text-amber-300">⚠️ ${t('aiOverloadWarn')}</div>
-            <div class="text-xs"><b>${escapeHtml(member.name)}</b> (${escapeHtml(lvObj.ru)} · ${(member.roles || []).join(', ')})</div>
-            <ul class="text-xs space-y-1 list-disc pl-4" style="color: var(--text-muted);">
-              ${reasons.map(r => `<li>${escapeHtml(r)}</li>`).join('')}
-            </ul>
-          </div>
-
-          <div id="aiLiveAdviceBox" class="${state.geminiApiKey ? '' : 'hidden'} card rounded-xl p-3 text-xs space-y-1.5">
-            <div class="font-semibold flex items-center gap-1.5" style="color: var(--accent-2);">🧠 Gemini AI анализирует задачу и команду...</div>
-            <div class="ai-thinking-bar"></div>
-          </div>
-
-          <div class="flex flex-col sm:flex-row flex-wrap justify-end gap-2 pt-2 border-t" style="border-color: var(--border-color);">
-            <button type="button" id="aiCancelBtn" class="px-3.5 py-2 rounded-xl card text-xs">${t('aiCancelAssign')}</button>
-            ${bestAlt ? `<button type="button" id="aiAltAssignBtn" class="px-3.5 py-2 rounded-xl card accent-pill text-xs font-semibold">✨ ${t('aiReassignBtn')} ${escapeHtml(bestAlt.member.name)} (${bestAlt.stats.totalMin}м)</button>` : ''}
-            <button type="button" id="aiForceAssignBtn" class="btn-accent px-4 py-2 rounded-xl text-xs font-semibold">${t('aiAssignAnyway')}</button>
-          </div>
-        </div>
-      `);
-
-      document.getElementById('aiCancelBtn').addEventListener('click', closeModal);
-      document.getElementById('aiForceAssignBtn').addEventListener('click', () => { closeModal(); onConfirmAssign(memberId); });
-      const altBtn = document.getElementById('aiAltAssignBtn');
-      if (altBtn && bestAlt) {
-        altBtn.addEventListener('click', () => { closeModal(); onConfirmAssign(bestAlt.member.id); });
-      }
-
-      // If Live Gemini API key is configured, fetch live expert advice on this exact task!
-      if (state.geminiApiKey) {
-        try {
-          const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(state.geminiApiKey.trim())}`;
-          const prompt = `Ты — опытный продюсер игровой/креативной студии. Коротко (2-3 предложения на русском) оцени задачу "${taskTitle}" (${taskDesc || 'без описания'}, ${durationMin} мин) для участника "${member.name}" (уровень: ${lvObj.ru}, опыт: ${member.expText || 'не указан'}, роли: ${(member.roles||[]).join(', ')}). На ${dayTitle} у него уже ${stats.count} задач на ${stats.totalMin} мин. Дай чёткую рекомендацию: потянет ли он или лучше разгрузить/передать ${bestAlt ? bestAlt.member.name : 'другому'}.`;
-          const resp = await fetch(endpoint, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] })
-          });
-          if (resp.ok) {
-            const data = await resp.json();
-            const txt = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-            const box = document.getElementById('aiLiveAdviceBox');
-            if (box && txt) {
-              box.innerHTML = `<div class="font-semibold" style="color: var(--accent-2);">🧠 Рекомендация Gemini AI:</div><div class="leading-relaxed">${escapeHtml(txt)}</div>`;
-            }
-          }
-        } catch (e) {
-          const box = document.getElementById('aiLiveAdviceBox');
-          if (box) box.classList.add('hidden');
-        }
+      // ALWAYS save immediately on the 1st click without blocking modals!
+      onConfirmAssign(memberId);
+      if (isOverloaded) {
+        showToast(`⚠️ ${member.name}: высокая нагрузка на «${dayTitle}» (${projectedCount} задач, ${projectedMin} мин)`);
       }
     }
 
     function openTaskModal(taskId, presetMilestoneId, presetDayId) {
+      if (sessionAccessMode === 'view') return;
       const folder = getActiveFolder();
+      if (!folder) return;
       ensureFolderDays(folder);
       const existing = taskId ? folder.tasks.find(x => x.id === taskId) : null;
-      const sortedMembers = [...folder.members].sort((a, b) => a.order - b.order);
-      const activeMsId = existing ? existing.milestoneId : (presetMilestoneId || '');
+      const sortedMembers = [...folder.members].sort((a, b) => (a.order || 0) - (b.order || 0));
+      const activeMsId = existing ? (existing.milestoneId || '') : (presetMilestoneId || '');
       const fallbackDay = folder.activeDayId === 'all' ? folder.days[folder.days.length - 1].id : folder.activeDayId;
       const activeDayId = existing ? (existing.dayId || fallbackDay) : (presetDayId || fallbackDay);
       openModal(`
-        <form id="taskForm" class="space-y-3.5">
+        <form id="taskForm" novalidate class="space-y-3.5">
           <h3 class="font-bold text-base">${existing ? t('taskModalTitleEdit') : t('taskModalTitleAdd')}</h3>
-          <div><label class="block text-xs mb-1" style="color: var(--text-muted);">${t('taskTitleLabel')} *</label><input id="tkTitle" required class="w-full" value="${escapeHtml(existing ? existing.title : '')}" /></div>
+          <div><label class="block text-xs mb-1" style="color: var(--text-muted);">${t('taskTitleLabel')} *</label><input id="tkTitle" class="w-full" placeholder="${state.lang === 'ru' ? 'Введите название задачи...' : 'Enter task title...'}" value="${escapeHtml(existing ? existing.title : '')}" /></div>
           <div><label class="block text-xs mb-1" style="color: var(--text-muted);">${t('taskDescLabel')}</label><textarea id="tkDesc" rows="3" class="w-full">${escapeHtml(existing ? existing.description : '')}</textarea></div>
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div><label class="block text-xs mb-1" style="color: var(--text-muted);">${t('taskTypeLabel')}</label><select id="tkType" class="w-full"><option value="personal" ${(existing ? existing.type : 'personal') === 'personal' ? 'selected' : ''}>👤 ${t('typePersonal')}</option><option value="team" ${existing && existing.type === 'team' ? 'selected' : ''}>🤝 ${t('typeTeam')}</option><option value="rest" ${existing && existing.type === 'rest' ? 'selected' : ''}>☕ ${t('typeRest')}</option></select></div>
@@ -5706,28 +5675,73 @@ create policy "public_hub_access" on hub_folders for all using (true) with check
             <label class="flex items-center gap-2 text-xs cursor-pointer"><input id="tkInToday" type="checkbox" ${(existing ? existing.isToday !== false : true) ? 'checked' : ''} /><span>${t('taskInTodayLabel')}</span></label>
             <label class="flex items-center gap-2 text-xs cursor-pointer"><input id="tkOnRoadmap" type="checkbox" ${(existing ? existing.onRoadmap : true) ? 'checked' : ''} /><span>${t('taskShowRoadmapLabel')}</span></label>
           </div>
-          <div class="flex justify-end gap-2 pt-3 border-t" style="border-color: var(--border-color);"><button type="button" id="cancelTaskBtn" class="px-4 py-2 rounded-lg card text-xs">${t('cancelBtn')}</button><button type="submit" class="btn-accent px-4 py-2 rounded-lg text-xs font-semibold">${t('saveBtn')}</button></div>
+          <div class="flex justify-end gap-2 pt-3 border-t" style="border-color: var(--border-color);"><button type="button" id="cancelTaskBtn" class="px-4 py-2 rounded-lg card text-xs">${t('cancelBtn')}</button><button type="submit" id="saveTaskSubmitBtn" class="btn-accent px-4 py-2 rounded-lg text-xs font-semibold">${t('saveBtn')}</button></div>
         </form>
       `);
+      const titleInput = document.getElementById('tkTitle');
+      if (titleInput) setTimeout(() => titleInput.focus(), 20);
       document.getElementById('cancelTaskBtn').addEventListener('click', closeModal);
+      let submitted = false;
       document.getElementById('taskForm').addEventListener('submit', (e) => {
         e.preventDefault();
-        const dur = Math.max(1, Number(document.getElementById('tkDuration').value) || 30);
-        const type = document.getElementById('tkType').value;
-        const newStatus = document.getElementById('tkStatus').value;
-        const wasDone = existing && existing.status === 'done';
-        const data = { id: existing ? existing.id : uid('t'), title: document.getElementById('tkTitle').value.trim(), description: document.getElementById('tkDesc').value.trim(), type, assigneeId: type === 'personal' ? document.getElementById('tkAssignee').value : '', status: newStatus, durationMin: dur, remainingSec: existing && existing.durationMin === dur ? existing.remainingSec : dur * 60, running: existing ? existing.running : false, timeSlot: document.getElementById('tkSlot').value.trim(), dayId: document.getElementById('tkDay').value, milestoneId: document.getElementById('tkMilestone').value, onRoadmap: document.getElementById('tkOnRoadmap').checked, isToday: document.getElementById('tkInToday').checked };
-        const commitTask = (finalAssigneeId) => {
-          data.assigneeId = data.type === 'personal' ? finalAssigneeId : '';
-          if (existing) Object.assign(existing, data); else folder.tasks.push(data);
-          saveState(); renderAll(); showToast(t('toastSaved'));
-          if (!wasDone && newStatus === 'done') checkAllTasksVictory(folder);
+        if (submitted) return;
+        const titleVal = (document.getElementById('tkTitle').value || '').trim();
+        if (!titleVal) {
+          if (titleInput) {
+            titleInput.style.borderColor = '#ef4444';
+            titleInput.focus();
+          }
+          showToast(state.lang === 'ru' ? 'Введите название задачи' : 'Please enter a task title');
+          return;
+        }
+        submitted = true;
+        const rawDur = Number(document.getElementById('tkDuration').value);
+        const dur = Math.min(1440, Math.max(1, Number.isFinite(rawDur) && rawDur > 0 ? Math.round(rawDur) : 30));
+        const type = document.getElementById('tkType').value || 'personal';
+        const newStatus = document.getElementById('tkStatus').value || 'todo';
+        const wasDone = !!(existing && existing.status === 'done');
+        const chosenDay = document.getElementById('tkDay').value || fallbackDay;
+        const data = {
+          id: existing ? existing.id : uid('t'),
+          title: titleVal,
+          description: (document.getElementById('tkDesc').value || '').trim(),
+          type,
+          assigneeId: type === 'personal' ? (document.getElementById('tkAssignee').value || '') : '',
+          status: newStatus,
+          durationMin: dur,
+          remainingSec: existing && existing.durationMin === dur ? existing.remainingSec : dur * 60,
+          running: existing ? !!existing.running : false,
+          timeSlot: (document.getElementById('tkSlot').value || '').trim(),
+          dayId: chosenDay,
+          milestoneId: document.getElementById('tkMilestone').value || '',
+          onRoadmap: !!document.getElementById('tkOnRoadmap').checked,
+          isToday: !!document.getElementById('tkInToday').checked
         };
-        closeModal();
-        if (data.type === 'personal' && data.assigneeId && data.status !== 'done') {
-          runWorkloadIntelligenceCheck(folder, data.assigneeId, data.dayId, data.title, data.description, data.durationMin, existing ? existing.id : null, commitTask);
+        if (existing) {
+          Object.assign(existing, data);
         } else {
-          commitTask(data.assigneeId);
+          folder.tasks.push(data);
+          // Ensure the newly added task is immediately visible in the current view
+          if (folder.activeDayId !== 'all' && folder.activeDayId !== data.dayId) {
+            folder.activeDayId = data.dayId;
+          }
+          if (state.taskFilterMemberId && state.taskFilterMemberId !== 'all') {
+            const matchesFilter =
+              (state.taskFilterMemberId === 'team' && data.type === 'team') ||
+              (state.taskFilterMemberId === 'rest' && data.type === 'rest') ||
+              (data.type === 'personal' && data.assigneeId === state.taskFilterMemberId);
+            if (!matchesFilter) state.taskFilterMemberId = 'all';
+          }
+          if (state.taskViewMode === 'today' && !data.isToday) {
+            state.taskViewMode = 'assign';
+          }
+        }
+        closeModal();
+        saveState();
+        renderAll();
+        showToast(t('toastSaved'));
+        if (!wasDone && newStatus === 'done') {
+          try { checkAllTasksVictory(folder); } catch (err) {}
         }
       });
     }
@@ -8476,36 +8490,38 @@ create policy "public_hub_access" on hub_folders for all using (true) with check
       renderAll();
       startGlobalTimer();
       await syncFromCloudIfConfigured();
-      setInterval(async () => {
+      const pollCloudSafely = async () => {
         if (!getCloudConfig() || cloudSaveTimer || cloudSavingInFlight) return;
+        if (Date.now() - lastLocalEditTime < 8000) return;
         const modalEl = document.getElementById('modalRoot');
         if (modalEl && !modalEl.classList.contains('hidden')) return;
+        const epochBefore = localEditEpoch;
         try {
           if (sessionAccessMode === 'view' || sessionAccessMode === 'work') {
             const targetId = sharedCloudFolderId || state.activeFolderId;
             if (!targetId) return;
             const rows = await cloudFetchFolders(targetId);
-            if (rows && rows.length > 0) {
-              const cur = state.folders[0];
-              if (!cur || JSON.stringify(cur) !== JSON.stringify(rows[0])) {
-                state.folders = [rows[0]];
-                state.activeFolderId = rows[0].id;
-                state.view = 'folder';
-                ensureFolderDays(rows[0]);
-                ensureThemeFields(rows[0]);
-                renderAll();
-              }
+            // Discard stale GET if user edited locally while GET was in-flight!
+            if (localEditEpoch !== epochBefore || cloudSaveTimer || cloudSavingInFlight || (Date.now() - lastLocalEditTime < 8000)) return;
+            if (rows && rows.length > 0 && isRemoteFolderNewer(state.folders[0], rows[0])) {
+              state.folders = [rows[0]];
+              state.activeFolderId = rows[0].id;
+              state.view = 'folder';
+              ensureFolderDays(rows[0]);
+              ensureThemeFields(rows[0]);
+              renderAll();
             }
           } else if (sessionAccessMode === 'director') {
             if (state.view === 'folder' && state.activeFolderId) {
               const rows = await cloudFetchFolders(state.activeFolderId);
+              if (localEditEpoch !== epochBefore || cloudSaveTimer || cloudSavingInFlight || (Date.now() - lastLocalEditTime < 8000)) return;
               if (rows && rows.length > 0) {
                 const idx = state.folders.findIndex(f => f.id === state.activeFolderId);
                 if (idx === -1) {
                   state.folders.unshift(rows[0]);
                   ensureFolderDays(rows[0]); ensureThemeFields(rows[0]);
                   renderAll();
-                } else if (JSON.stringify(state.folders[idx]) !== JSON.stringify(rows[0])) {
+                } else if (isRemoteFolderNewer(state.folders[idx], rows[0])) {
                   state.folders[idx] = rows[0];
                   ensureFolderDays(rows[0]); ensureThemeFields(rows[0]);
                   try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch (e) {}
@@ -8514,38 +8530,17 @@ create policy "public_hub_access" on hub_folders for all using (true) with check
                 }
               }
             } else if (state.view === 'home') {
-              const allRows = await cloudFetchFolders(null);
-              if (allRows && allRows.length > 0 && JSON.stringify(state.folders) !== JSON.stringify(allRows)) {
-                state.folders = allRows;
-                state.folders.forEach(f => { ensureFolderDays(f); ensureThemeFields(f); });
-                try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch (e) {}
-                idbSave(state);
-                renderAll();
-              }
+              await syncFromCloudIfConfigured();
             }
           }
         } catch (e) {}
-      }, 4500);
+      };
+      setInterval(pollCloudSafely, 4500);
 
       // Instant cloud sync when returning to the tab from Discord / switching devices!
       const pullOnFocus = async () => {
-        if (document.hidden || !getCloudConfig() || cloudSaveTimer || cloudSavingInFlight) return;
-        try {
-          if (sessionAccessMode === 'view' || sessionAccessMode === 'work') {
-            const targetId = sharedCloudFolderId || state.activeFolderId;
-            if (!targetId) return;
-            const rows = await cloudFetchFolders(targetId);
-            if (rows && rows.length > 0 && JSON.stringify(state.folders[0]) !== JSON.stringify(rows[0])) {
-              state.folders = [rows[0]];
-              state.activeFolderId = rows[0].id;
-              state.view = 'folder';
-              ensureFolderDays(rows[0]); ensureThemeFields(rows[0]);
-              renderAll();
-            }
-          } else if (sessionAccessMode === 'director') {
-            await syncFromCloudIfConfigured();
-          }
-        } catch (e) {}
+        if (document.hidden) return;
+        await pollCloudSafely();
       };
       window.addEventListener('focus', pullOnFocus);
       document.addEventListener('visibilitychange', pullOnFocus);
