@@ -2959,21 +2959,56 @@ create policy "public_hub_access" on hub_folders for all using (true) with check
       return null;
     }
 
+    const PUBLIC_SITE_URL = 'https://ridleshine-pixel.github.io/studio-hub/';
+    let lastCloudError = '';
+
+    function getPublicShareBaseUrl() {
+      try {
+        const href = window.location.href || '';
+        if (/^https?:\/\//i.test(href) && !/localhost|127\.0\.0\.1/i.test(href)) {
+          return href.split('#')[0].split('?')[0];
+        }
+      } catch (e) {}
+      return PUBLIC_SITE_URL;
+    }
+
     async function cloudUpsertFolder(folder) {
       const cfg = getCloudConfig();
-      if (!cfg || !folder || !folder.id) return false;
-      try {
-        const resp = await fetch(`${cfg.url}/rest/v1/hub_folders`, {
+      if (!cfg || !folder || !folder.id) { lastCloudError = 'Нет конфигурации облака'; return false; }
+      const sendPayload = async (payloadObj) => {
+        const resp = await fetch(`${cfg.url}/rest/v1/hub_folders?on_conflict=id`, {
           method: 'POST',
           cache: 'no-store',
           headers: buildCloudHeaders(cfg, {
             'Content-Type': 'application/json',
             'Prefer': 'resolution=merge-duplicates,return=minimal'
           }),
-          body: JSON.stringify({ id: folder.id, data: folder, updated_at: new Date().toISOString() })
+          body: JSON.stringify({ id: payloadObj.id, data: payloadObj, updated_at: new Date().toISOString() })
         });
-        return resp.ok;
-      } catch (e) { return false; }
+        if (!resp.ok) {
+          let errTxt = '';
+          try { errTxt = (await resp.text()).slice(0, 140); } catch (e) {}
+          lastCloudError = `HTTP ${resp.status}${errTxt ? ': ' + errTxt : ''}`;
+          return { ok: false, status: resp.status };
+        }
+        lastCloudError = '';
+        return { ok: true, status: resp.status };
+      };
+      try {
+        const res = await sendPayload(folder);
+        if (res.ok) return true;
+        // If payload too large (e.g. huge base64 member avatar), retry with trimmed avatar data
+        if (res.status === 413) {
+          const light = JSON.parse(JSON.stringify(folder));
+          (light.members || []).forEach(m => { if (m.photo && m.photo.length > 40000) m.photo = ''; });
+          const retryRes = await sendPayload(light);
+          return retryRes.ok;
+        }
+        return false;
+      } catch (e) {
+        lastCloudError = String(e && e.message || e || 'Network error');
+        return false;
+      }
     }
 
     async function cloudDeleteFolder(folderId) {
@@ -3184,19 +3219,22 @@ create policy "public_hub_access" on hub_folders for all using (true) with check
 
       try {
         const h = window.location.hash || '';
-        if (h.startsWith('#view=') || h.startsWith('#work=')) {
+        if (h.startsWith('#view=') || h.startsWith('#work=') || h.startsWith('#admin=')) {
           const isView = h.startsWith('#view=');
-          const payload = JSON.parse(decodeURIComponent(escape(atob(h.slice(6)))));
+          const isAdmin = h.startsWith('#admin=');
+          const prefixLen = isAdmin ? 7 : 6;
+          const payload = JSON.parse(decodeURIComponent(escape(atob(h.slice(prefixLen)))));
           if (payload && payload.folder) {
-            sessionAccessMode = isView ? 'view' : 'work';
+            sessionAccessMode = isAdmin ? 'director' : (isView ? 'view' : 'work');
             state = createDefaultState();
             state.lang = payload.lang || 'ru';
             state.folders = [payload.folder];
             state.activeFolderId = payload.folder.id;
             state.view = 'folder';
-            state.activeTab = isView ? 'roadmap' : 'tasks';
-            state.roleMode = 'member';
+            state.activeTab = (isView || isAdmin) ? 'roadmap' : 'tasks';
+            state.roleMode = isAdmin ? 'director' : 'member';
             ensureFolderDays(payload.folder);
+            ensureThemeFields(payload.folder);
             return;
           }
         }
@@ -3254,14 +3292,21 @@ create policy "public_hub_access" on hub_folders for all using (true) with check
       if (sessionAccessMode !== 'director' || !getCloudConfig()) return;
       const remoteFolders = await cloudFetchFolders(null);
       if (remoteFolders && remoteFolders.length > 0) {
-        state.folders = remoteFolders;
+        const remoteMap = new Map(remoteFolders.map(f => [f.id, f]));
+        const localOnly = (state.folders || []).filter(f => f && f.id && !remoteMap.has(f.id));
+        state.folders = [...remoteFolders, ...localOnly];
+        // Push any local-only folders up to Supabase so they become available on all devices
+        localOnly.forEach(f => cloudUpsertFolder(f));
         if (!state.folders.some(f => f.id === state.activeFolderId)) {
           state.activeFolderId = state.folders[0].id;
         }
-        state.folders.forEach(f => ensureFolderDays(f));
+        state.folders.forEach(f => { ensureFolderDays(f); ensureThemeFields(f); });
         try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch (e) {}
         idbSave(state);
         renderAll();
+      } else if (state.folders && state.folders.length > 0) {
+        // Cloud table is empty: push existing local folders up so share links work immediately!
+        state.folders.forEach(f => cloudUpsertFolder(f));
       }
     }
 
@@ -4658,6 +4703,10 @@ create policy "public_hub_access" on hub_folders for all using (true) with check
 
     function applyHashRouteIfAny() {
       if (sessionAccessMode !== 'director') return;
+      try {
+        const sp = new URLSearchParams(window.location.search);
+        if (sp.get('cloud')) return;
+      } catch (e) {}
       const h = window.location.hash || '';
       if (!h.startsWith('#/')) return;
       if (h === '#/' || h === '#/home') { state.view = 'home'; return; }
@@ -8177,31 +8226,18 @@ create policy "public_hub_access" on hub_folders for all using (true) with check
       document.getElementById('switchModeBtn').addEventListener('click', () => { closeModal(); toggleRoleMode(); });
     }
 
-    async function buildFolderShareUrl(folderId, mode) {
+    function buildFolderShareUrl(folderId, mode) {
       const f = state.folders.find(x => x.id === folderId) || getActiveFolder();
       const cfg = getCloudConfig();
-      const base = window.location.href.split('#')[0].split('?')[0];
-      if (mode === 'admin_all' && cfg) {
-        for (const folderItem of state.folders) {
-          await cloudUpsertFolder(folderItem);
-        }
-        const extra = (DEFAULT_CLOUD_CONFIG.url && DEFAULT_CLOUD_CONFIG.key)
-          ? ''
-          : `&su=${encodeURIComponent(cfg.url)}&sk=${encodeURIComponent(cfg.key)}`;
+      const base = getPublicShareBaseUrl();
+      if (mode === 'admin_all') {
+        const extra = (cfg && !(DEFAULT_CLOUD_CONFIG.url && DEFAULT_CLOUD_CONFIG.key))
+          ? `&su=${encodeURIComponent(cfg.url)}&sk=${encodeURIComponent(cfg.key)}`
+          : '';
         return `${base}?mode=admin${extra}`;
       }
       if (!f) return null;
       if (cfg) {
-        // CRITICAL: Await cloud upsert BEFORE returning link so other devices immediately see the folder!
-        const ok = await cloudUpsertFolder(f);
-        if (mode === 'admin') {
-          for (const folderItem of state.folders) {
-            if (folderItem.id !== f.id) cloudUpsertFolder(folderItem);
-          }
-        }
-        if (!ok) {
-          showToast('⚠️ Не удалось загрузить в облако — проверьте интернет');
-        }
         const extra = (DEFAULT_CLOUD_CONFIG.url && DEFAULT_CLOUD_CONFIG.key)
           ? ''
           : `&su=${encodeURIComponent(cfg.url)}&sk=${encodeURIComponent(cfg.key)}`;
@@ -8215,39 +8251,79 @@ create policy "public_hub_access" on hub_folders for all using (true) with check
       return base + '#' + mode + '=' + encoded;
     }
 
+    function copyTextSynchronously(text, inputEl, toastMsg) {
+      if (!text) { showToast(t('toastLinkTooLarge')); return; }
+      if (inputEl) {
+        try { inputEl.focus(); inputEl.select(); inputEl.setSelectionRange(0, text.length); } catch (e) {}
+      }
+      let copied = false;
+      try { copied = document.execCommand('copy'); } catch (e) {}
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(() => {
+          showToast(toastMsg);
+        }).catch(() => {
+          if (!copied) fallbackCopy(text);
+          showToast(toastMsg);
+        });
+      } else {
+        if (!copied) fallbackCopy(text);
+        showToast(toastMsg);
+      }
+    }
+
     function openFolderShareModal(folderId) {
       if (sessionAccessMode !== 'director') return;
       const f = state.folders.find(x => x.id === folderId) || getActiveFolder();
       if (!f) return;
-      // Immediately push latest folder snapshot to Supabase in background as soon as modal opens
-      if (getCloudConfig()) cloudUpsertFolder(f);
+
+      const viewUrl = buildFolderShareUrl(f.id, 'view') || '';
+      const workUrl = buildFolderShareUrl(f.id, 'work') || '';
+      const adminUrl = buildFolderShareUrl(f.id, 'admin') || '';
+      const adminAllUrl = buildFolderShareUrl(f.id, 'admin_all') || '';
+
       openModal(`
         <div class="space-y-3.5">
           <div class="flex items-center gap-2">
             <i data-lucide="link-2" class="w-5 h-5" style="color: var(--accent-2);"></i>
             <h3 class="font-bold text-base">${t('folderShareTitle')}: ${escapeHtml(f.name)}</h3>
           </div>
-          <p class="text-xs leading-relaxed" style="color: var(--text-muted);">${t('folderShareDesc')}</p>
-          ${getCloudConfig() ? `<div class="text-xs px-3 py-2 rounded-xl bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">${t('cloudLiveLinkNote')}</div>` : ''}
+          <div id="shareCloudLiveStatus" class="text-xs px-3 py-2 rounded-xl bg-sky-500/15 text-sky-200 border border-sky-400/30 flex items-center justify-between gap-2">
+            <span>⏳ Синхронизация проекта с облаком Supabase...</span>
+            <button id="forceCloudSyncBtn" type="button" class="px-2 py-0.5 rounded-md card text-[11px] font-semibold">🔄 Повторить</button>
+          </div>
 
-          <div class="card rounded-xl p-3.5 space-y-2">
+          <div class="card rounded-xl p-3 space-y-2">
             <div class="font-bold text-xs flex items-center gap-1.5">👁 ${t('viewLinkTitle')}</div>
-            <p class="text-[11px]" style="color: var(--text-muted);">Только просмотр этой папки с любого устройства (редактирование, дизайн, слайды и «Все папки» скрыты).</p>
-            <button id="copyFolderViewBtn" class="btn-accent w-full py-2 rounded-lg text-xs font-semibold">${t('copyViewLinkBtn')}</button>
+            <p class="text-[11px]" style="color: var(--text-muted);">Только просмотр этой папки с любого устройства (для Discord / отчётности).</p>
+            <div class="flex gap-1.5">
+              <input id="shareViewUrlInput" type="text" readonly class="flex-1 text-[11px] font-mono px-2.5 py-1.5 rounded-lg" value="${escapeHtml(viewUrl)}" />
+              <button id="copyFolderViewBtn" type="button" class="btn-accent px-3 py-1.5 rounded-lg text-xs font-semibold shrink-0">Копировать</button>
+            </div>
           </div>
 
-          <div class="card rounded-xl p-3.5 space-y-2">
+          <div class="card rounded-xl p-3 space-y-2">
             <div class="font-bold text-xs flex items-center gap-1.5">🛠 ${t('workLinkTitle')}</div>
-            <p class="text-[11px]" style="color: var(--text-muted);">Редактирование задач и дорожной карты внутри этой папки с любого устройства (без доступа ко «Всем папкам», дизайну и ссылкам).</p>
-            <button id="copyFolderWorkBtn" class="card w-full py-2 rounded-lg text-xs font-semibold accent-pill">${t('copyWorkLinkBtn')}</button>
+            <p class="text-[11px]" style="color: var(--text-muted);">Редактирование задач и дорожной карты внутри этой папки с любого устройства.</p>
+            <div class="flex gap-1.5">
+              <input id="shareWorkUrlInput" type="text" readonly class="flex-1 text-[11px] font-mono px-2.5 py-1.5 rounded-lg" value="${escapeHtml(workUrl)}" />
+              <button id="copyFolderWorkBtn" type="button" class="card px-3 py-1.5 rounded-lg text-xs font-semibold accent-pill shrink-0">Копировать</button>
+            </div>
           </div>
 
-          <div class="card rounded-xl p-3.5 space-y-2 border border-amber-400/40" style="background: rgba(245, 158, 11, 0.08);">
-            <div class="font-bold text-xs flex items-center gap-1.5 text-amber-300">👑 Ссылка для Админа (Полный доступ)</div>
-            <p class="text-[11px]" style="color: var(--text-muted);">Для переноса полного доступа Главного на ваш телефон или другой ПК: открывает все папки, дизайн, экспорт и живое облако.</p>
-            <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
-              <button id="copyFolderAdminBtn" class="card w-full py-2 px-3 rounded-lg text-xs font-bold text-amber-200 border border-amber-400/50">👑 Админ (эта папка)</button>
-              <button id="copyHubAdminBtn" class="card w-full py-2 px-3 rounded-lg text-xs font-bold text-amber-200 border border-amber-400/50">👑 Админ (все папки)</button>
+          <div class="card rounded-xl p-3 space-y-2.5 border border-amber-400/40" style="background: rgba(245, 158, 11, 0.08);">
+            <div class="font-bold text-xs flex items-center gap-1.5 text-amber-300">👑 Ссылка для Админа (Полный доступ с другого устройства)</div>
+            <p class="text-[11px]" style="color: var(--text-muted);">Перешлите себе в Discord — откроет проект с правами Главного, всеми папками, дизайном и живым облаком.</p>
+            <div class="space-y-1.5">
+              <div class="text-[10px] font-semibold text-amber-200/90">Эта папка (Админ):</div>
+              <div class="flex gap-1.5">
+                <input id="shareAdminUrlInput" type="text" readonly class="flex-1 text-[11px] font-mono px-2.5 py-1.5 rounded-lg" value="${escapeHtml(adminUrl)}" />
+                <button id="copyFolderAdminBtn" type="button" class="card px-3 py-1.5 rounded-lg text-xs font-bold text-amber-200 border border-amber-400/50 shrink-0">Копировать</button>
+              </div>
+              <div class="text-[10px] font-semibold text-amber-200/90 pt-1">Весь Hub — все папки (Админ):</div>
+              <div class="flex gap-1.5">
+                <input id="shareHubAdminUrlInput" type="text" readonly class="flex-1 text-[11px] font-mono px-2.5 py-1.5 rounded-lg" value="${escapeHtml(adminAllUrl)}" />
+                <button id="copyHubAdminBtn" type="button" class="card px-3 py-1.5 rounded-lg text-xs font-bold text-amber-200 border border-amber-400/50 shrink-0">Копировать</button>
+              </div>
             </div>
           </div>
 
@@ -8256,33 +8332,49 @@ create policy "public_hub_access" on hub_folders for all using (true) with check
       `);
       document.getElementById('closeFolderShareBtn').addEventListener('click', closeModal);
 
-      const copyWithSync = async (btnEl, mode, toastMsg) => {
-        const origText = btnEl.textContent;
-        btnEl.disabled = true;
-        btnEl.textContent = '☁️ Сохраняем в облако...';
-        try {
-          const url = await buildFolderShareUrl(f.id, mode);
-          if (!url) { showToast(t('toastLinkTooLarge')); return; }
-          if (navigator.clipboard && navigator.clipboard.writeText) {
-            await navigator.clipboard.writeText(url).catch(() => fallbackCopy(url));
-          } else {
-            fallbackCopy(url);
-          }
-          showToast(toastMsg);
-        } finally {
-          btnEl.disabled = false;
-          btnEl.textContent = origText;
+      // Push ALL folders to Supabase immediately & show real live cloud status!
+      const syncNow = async () => {
+        const badge = document.getElementById('shareCloudLiveStatus');
+        if (!getCloudConfig()) {
+          if (badge) badge.innerHTML = '<span>⚠️ Облако не настроено — ссылки работают локально.</span>';
+          return;
+        }
+        if (badge) badge.querySelector('span').textContent = '⏳ Загружаем проект в облако Supabase...';
+        const ok = await cloudUpsertFolder(f);
+        for (const other of state.folders) {
+          if (other && other.id !== f.id) cloudUpsertFolder(other);
+        }
+        if (!document.getElementById('shareCloudLiveStatus')) return;
+        const b = document.getElementById('shareCloudLiveStatus');
+        if (ok) {
+          b.className = 'text-xs px-3 py-2 rounded-xl bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 flex items-center justify-between gap-2';
+          b.querySelector('span').textContent = '✅ Проект в облаке Supabase — ссылки готовы для Discord и любых устройств!';
+        } else {
+          b.className = 'text-xs px-3 py-2 rounded-xl bg-rose-500/15 text-rose-200 border border-rose-500/40 flex items-center justify-between gap-2';
+          b.querySelector('span').textContent = `⚠️ Ошибка сохранения в облако (${lastCloudError || 'проверьте интернет / Supabase'})`;
         }
       };
+      syncNow();
+      const forceBtn = document.getElementById('forceCloudSyncBtn');
+      if (forceBtn) forceBtn.addEventListener('click', syncNow);
 
-      const vBtn = document.getElementById('copyFolderViewBtn');
-      if (vBtn) vBtn.addEventListener('click', () => copyWithSync(vBtn, 'view', t('viewLinkCopied')));
-      const wBtn = document.getElementById('copyFolderWorkBtn');
-      if (wBtn) wBtn.addEventListener('click', () => copyWithSync(wBtn, 'work', t('workLinkCopied')));
-      const aBtn = document.getElementById('copyFolderAdminBtn');
-      if (aBtn) aBtn.addEventListener('click', () => copyWithSync(aBtn, 'admin', '👑 Ссылка Админа (полный доступ) скопирована!'));
-      const hBtn = document.getElementById('copyHubAdminBtn');
-      if (hBtn) hBtn.addEventListener('click', () => copyWithSync(hBtn, 'admin_all', '👑 Ссылка Админа на все папки скопирована!'));
+      // 100% SYNCHRONOUS clipboard copy inside click handler (never loses user gesture!)
+      document.getElementById('copyFolderViewBtn').addEventListener('click', () => {
+        copyTextSynchronously(viewUrl, document.getElementById('shareViewUrlInput'), t('viewLinkCopied'));
+        if (getCloudConfig()) cloudUpsertFolder(f);
+      });
+      document.getElementById('copyFolderWorkBtn').addEventListener('click', () => {
+        copyTextSynchronously(workUrl, document.getElementById('shareWorkUrlInput'), t('workLinkCopied'));
+        if (getCloudConfig()) cloudUpsertFolder(f);
+      });
+      document.getElementById('copyFolderAdminBtn').addEventListener('click', () => {
+        copyTextSynchronously(adminUrl, document.getElementById('shareAdminUrlInput'), '👑 Ссылка Админа (эта папка) скопирована!');
+        if (getCloudConfig()) syncNow();
+      });
+      document.getElementById('copyHubAdminBtn').addEventListener('click', () => {
+        copyTextSynchronously(adminAllUrl, document.getElementById('shareHubAdminUrlInput'), '👑 Ссылка Админа (все папки) скопирована!');
+        if (getCloudConfig()) syncNow();
+      });
     }
 
     function openGuideModal() {
@@ -8434,6 +8526,29 @@ create policy "public_hub_access" on hub_folders for all using (true) with check
           }
         } catch (e) {}
       }, 4500);
+
+      // Instant cloud sync when returning to the tab from Discord / switching devices!
+      const pullOnFocus = async () => {
+        if (document.hidden || !getCloudConfig() || cloudSaveTimer || cloudSavingInFlight) return;
+        try {
+          if (sessionAccessMode === 'view' || sessionAccessMode === 'work') {
+            const targetId = sharedCloudFolderId || state.activeFolderId;
+            if (!targetId) return;
+            const rows = await cloudFetchFolders(targetId);
+            if (rows && rows.length > 0 && JSON.stringify(state.folders[0]) !== JSON.stringify(rows[0])) {
+              state.folders = [rows[0]];
+              state.activeFolderId = rows[0].id;
+              state.view = 'folder';
+              ensureFolderDays(rows[0]); ensureThemeFields(rows[0]);
+              renderAll();
+            }
+          } else if (sessionAccessMode === 'director') {
+            await syncFromCloudIfConfigured();
+          }
+        } catch (e) {}
+      };
+      window.addEventListener('focus', pullOnFocus);
+      document.addEventListener('visibilitychange', pullOnFocus);
     }
 
     window.addEventListener('DOMContentLoaded', initApp);
